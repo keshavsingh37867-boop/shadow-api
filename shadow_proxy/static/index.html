@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const savedTheme = localStorage.getItem("shadow-color-scheme");
+      if (savedTheme === "light" || savedTheme === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = savedTheme;
+      }
+    } catch {}
+  </script>
+  <title>Shadow API | Active Cost, Loop &amp; Prompt Guard</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to live telemetry</a>
+
+  <header class="site-header">
+    <div class="header-brand">
+      <svg class="brand-mark" role="img" aria-label="Shadow API shield" viewBox="0 0 28 28" width="28" height="28">
+        <path d="M14 2L4 6.5v7.2c0 6.2 4.3 11.9 10 13.3 5.7-1.4 10-7.1 10-13.3V6.5L14 2z" fill="none" stroke="currentColor" stroke-width="2.2"/>
+        <path d="M9.5 14.5l3 3 6-6.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <div>
+        <div class="brand-title">Shadow API</div>
+        <p class="brand-subtitle">Active Cost-Saving &amp; Bill-Spike Guard</p>
+      </div>
+    </div>
+
+    <div class="header-controls">
+      <div class="connection-pill" id="sse-status" role="status">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="sse-status-text">Connecting stream…</span>
+      </div>
+
+      <fieldset class="mode-switch" aria-label="Protection mode">
+        <legend class="visually-hidden">Protection mode</legend>
+        <label class="mode-option">
+          <input type="radio" name="protection-mode" value="audit">
+          <span>Audit</span>
+        </label>
+        <label class="mode-option">
+          <input type="radio" name="protection-mode" value="alert">
+          <span>Alert</span>
+        </label>
+        <label class="mode-option">
+          <input type="radio" name="protection-mode" value="enforce">
+          <span>Enforce (429)</span>
+        </label>
+      </fieldset>
+
+      <button type="button" class="btn btn-danger" id="kill-switch-btn" aria-pressed="false">
+        Kill Switch: Off
+      </button>
+      <a class="btn btn-secondary" href="/api/export/calls.csv" download="shadow-api-telemetry.csv">
+        Export CSV
+      </a>
+      <button type="button" class="btn btn-secondary" id="open-settings-btn">
+        Settings &amp; Rules
+      </button>
+      <button type="button" class="btn btn-ghost" id="reset-demo-btn">
+        Reset Data
+      </button>
+    </div>
+  </header>
+
+  <main id="main-content" class="dashboard-shell" tabindex="-1">
+    <section class="hero-strip" aria-labelledby="overview-heading">
+      <div class="hero-title-row">
+        <div>
+          <h1 id="overview-heading">Real-Time Spend, Savings &amp; Anomaly Guard</h1>
+          <p class="muted-note">
+            Proxy endpoint: <code id="proxy-endpoint-code">http://127.0.0.1:8787/proxy/&lt;provider&gt;/...</code>
+            <span class="copy">
+              <button type="button" class="copy-button" command="--copy" commandfor="proxy-endpoint-code" aria-label="Copy proxy base URL">
+                <span class="copy-label">Copy</span>
+              </button>
+              <span class="tip" role="status"></span>
+            </span>
+          </p>
+        </div>
+        <div class="mode-banner" id="mode-banner">
+          Mode: <strong id="mode-banner-value">alert</strong>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <article class="kpi-card kpi-card-savings">
+          <h2 class="kpi-label">Total Saved by Shadow</h2>
+          <p class="kpi-value kpi-value-ok" id="kpi-total-saved">$0.00</p>
+          <p class="kpi-sub" id="kpi-saved-sub">$0.00 active + $0.00 blocked loops</p>
+        </article>
+        <article class="kpi-card">
+          <h2 class="kpi-label">Today's Spend</h2>
+          <p class="kpi-value" id="kpi-today-spend">$0.0000</p>
+          <p class="kpi-sub" id="kpi-budget-sub">Daily cap: $50.00</p>
+        </article>
+        <article class="kpi-card">
+          <h2 class="kpi-label">Projected Burn Rate</h2>
+          <p class="kpi-value" id="kpi-hourly-burn">$0.00/hr</p>
+          <p class="kpi-sub" id="kpi-daily-proj">$0.00 projected / 24h</p>
+        </article>
+        <article class="kpi-card">
+          <h2 class="kpi-label">Cache &amp; Efficiency</h2>
+          <p class="kpi-value" id="kpi-efficiency">100%</p>
+          <p class="kpi-sub" id="kpi-cache-sub">0% cache hit • 0 optimized</p>
+        </article>
+        <article class="kpi-card">
+          <h2 class="kpi-label">Open Anomaly Alerts</h2>
+          <p class="kpi-value" id="kpi-open-alerts">0</p>
+          <p class="kpi-sub" id="kpi-blocked-calls">0 calls blocked by guard</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="simulator-panel card" aria-labelledby="sim-heading">
+      <div class="panel-header">
+        <div>
+          <h2 id="sim-heading">Active Auto-Savings &amp; Live Incident Simulator</h2>
+          <p class="muted-note">Toggle live cost optimizations (inactive in Audit mode) and fire workloads to see Spend vs. Savings in real time.</p>
+        </div>
+      </div>
+
+      <div class="autopilot-bar" role="group" aria-label="Active optimization toggles">
+        <label class="toggle-chip">
+          <input type="checkbox" id="opt-auto-cache" checked>
+          <span>Smart Response Cache</span>
+        </label>
+        <label class="toggle-chip">
+          <input type="checkbox" id="opt-auto-downgrade" checked>
+          <span>Auto-Downgrade Trivial Prompts</span>
+        </label>
+        <label class="toggle-chip">
+          <input type="checkbox" id="opt-auto-cap" checked>
+          <span>Auto-Cap Unbounded Tokens</span>
+        </label>
+        <label class="toggle-chip">
+          <input type="checkbox" id="opt-auto-trim">
+          <span>Auto-Trim Long Chat History</span>
+        </label>
+      </div>
+
+      <div class="sim-actions" id="sim-buttons">
+        <button type="button" class="btn btn-primary" data-scenario="auto_savings_showcase">Active Savings Showcase</button>
+        <button type="button" class="btn btn-secondary" data-scenario="healthy_traffic">Healthy Traffic</button>
+        <button type="button" class="btn btn-danger" data-scenario="rogue_loop">Simulate Rogue Loop</button>
+        <button type="button" class="btn btn-warning" data-scenario="prompt_bloat">Simulate Prompt Bloat</button>
+        <button type="button" class="btn btn-warning" data-scenario="model_overprovisioning">Over-Provisioned Model</button>
+        <button type="button" class="btn btn-danger" data-scenario="retry_storm">429 Retry Storm</button>
+        <button type="button" class="btn btn-secondary" data-scenario="cloud_api_burst">Cloud API Burst</button>
+      </div>
+      <p class="sim-feedback" id="sim-feedback" role="status" aria-live="polite"></p>
+    </section>
+
+    <section class="analytics-grid" aria-label="Burn rate and caller analytics">
+      <article class="card chart-card">
+        <div class="panel-header">
+          <h2>10-Minute Spend vs. Saved Timeline</h2>
+          <span class="muted-note" id="timeline-calls-note">0 calls in last hour</span>
+        </div>
+        <figure class="chart-figure">
+          <svg id="burn-chart" class="burn-chart" viewBox="0 0 640 180" role="img" aria-labelledby="burn-chart-title">
+            <title id="burn-chart-title">API spend, savings, and anomaly buckets over the last 10 minutes</title>
+          </svg>
+          <figcaption class="chart-legend">
+            <span><i class="swatch swatch-normal" aria-hidden="true"></i> Spend ($)</span>
+            <span><i class="swatch swatch-saved" aria-hidden="true"></i> Saved / Avoided ($)</span>
+            <span><i class="swatch swatch-alert" aria-hidden="true"></i> Anomaly Window</span>
+            <span><i class="swatch swatch-blocked" aria-hidden="true"></i> Blocked (429)</span>
+          </figcaption>
+        </figure>
+      </article>
+
+      <article class="card callers-card">
+        <div class="panel-header">
+          <h2>Top Callers &amp; Service Quarantine</h2>
+          <span class="muted-note">Spend &amp; savings (60m)</span>
+        </div>
+        <ul class="caller-list" id="caller-list">
+          <li class="empty-state">No API calls recorded yet. Run a simulation or route traffic through port 8787.</li>
+        </ul>
+      </article>
+    </section>
+
+    <section class="workspace-tabs card" aria-label="Telemetry views">
+      <div class="tablist" role="tablist" aria-label="Telemetry sections" id="main-tablist">
+        <button type="button" role="tab" id="tab-calls" aria-selected="true" tabindex="0" data-panel="panel-calls">
+          Live Request Stream
+        </button>
+        <button type="button" role="tab" id="tab-alerts" aria-selected="false" tabindex="-1" data-panel="panel-alerts">
+          Alerts &amp; Prompt Fixes (<span id="tab-alerts-count">0</span>)
+        </button>
+        <button type="button" role="tab" id="tab-sandbox" aria-selected="false" tabindex="-1" data-panel="panel-sandbox">
+          Prompt Optimizer Sandbox
+        </button>
+        <button type="button" role="tab" id="tab-webhooks" aria-selected="false" tabindex="-1" data-panel="panel-webhooks">
+          Slack / Discord Alert Log
+        </button>
+        <button type="button" role="tab" id="tab-quickstart" aria-selected="false" tabindex="-1" data-panel="panel-quickstart">
+          1-Line SDK Integration
+        </button>
+      </div>
+
+      <div id="panel-calls" role="tabpanel" aria-labelledby="tab-calls" class="tab-panel">
+        <div tabindex="0" role="region" aria-labelledby="calls-caption" class="table-wrapper">
+          <table class="calls-table">
+            <caption id="calls-caption" class="visually-hidden">Recent third-party API calls monitored by Shadow API</caption>
+            <thead>
+              <tr>
+                <th scope="col">Time</th>
+                <th scope="col">Service</th>
+                <th scope="col">Target &amp; Optimization</th>
+                <th scope="col">Tokens</th>
+                <th scope="col">Spent / Saved</th>
+                <th scope="col">Score</th>
+                <th scope="col">Status</th>
+                <th scope="col">Findings</th>
+              </tr>
+            </thead>
+            <tbody id="calls-tbody">
+              <tr>
+                <td colspan="8" class="empty-cell">Waiting for proxied API traffic…</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="panel-alerts" role="tabpanel" aria-labelledby="tab-alerts" class="tab-panel" hidden>
+        <div class="panel-toolbar">
+          <label for="alert-status-filter">Filter alerts:</label>
+          <select id="alert-status-filter">
+            <option value="open">Open only</option>
+            <option value="all">All alerts</option>
+            <option value="acknowledged">Acknowledged</option>
+            <option value="resolved">Resolved</option>
+          </select>
+        </div>
+        <div id="alerts-list" class="alerts-grid">
+          <p class="empty-state">No anomaly alerts triggered yet.</p>
+        </div>
+      </div>
+
+      <div id="panel-sandbox" role="tabpanel" aria-labelledby="tab-sandbox" class="tab-panel" hidden>
+        <div class="sandbox-grid">
+          <form id="sandbox-form" class="sandbox-form">
+            <div class="panel-header">
+              <h3>Test Prompt Cost &amp; Auto-Optimization</h3>
+              <button type="button" class="btn btn-secondary" id="sandbox-preset-btn">Load Bloated Preset</button>
+            </div>
+            <div class="form-grid">
+              <div class="form-field">
+                <label for="sb-provider">Provider</label>
+                <select id="sb-provider" name="provider">
+                  <option value="openai">OpenAI</option>
+                  <option value="anthropic">Anthropic</option>
+                  <option value="gemini">Google Gemini</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="sb-model">Model</label>
+                <select id="sb-model" name="model">
+                  <option value="gpt-4o">gpt-4o (Flagship)</option>
+                  <option value="gpt-4.1">gpt-4.1 (Flagship)</option>
+                  <option value="o1">o1 (Reasoning)</option>
+                  <option value="claude-3-7-sonnet">claude-3-7-sonnet</option>
+                  <option value="claude-opus-4">claude-opus-4</option>
+                  <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="sb-monthly-calls">Est. Monthly Calls</label>
+                <input id="sb-monthly-calls" name="monthly_calls" type="number" min="100" step="500" value="25000">
+              </div>
+              <div class="form-field">
+                <label for="sb-history-turns">Chat History Turns</label>
+                <input id="sb-history-turns" name="history_turns" type="number" min="0" max="60" value="0">
+              </div>
+              <div class="form-field form-field-full">
+                <label for="sb-system-prompt">System Prompt</label>
+                <textarea id="sb-system-prompt" name="system_prompt" rows="4" placeholder="Paste your system instructions..."></textarea>
+              </div>
+              <div class="form-field form-field-full">
+                <label for="sb-user-prompt">User Prompt</label>
+                <textarea id="sb-user-prompt" name="user_prompt" rows="2">Classify ticket #841 as urgent or normal.</textarea>
+              </div>
+            </div>
+            <div class="sandbox-submit-row">
+              <button type="submit" class="btn btn-primary">Analyze &amp; Optimize Prompt</button>
+            </div>
+          </form>
+
+          <div id="sandbox-results" class="sandbox-results">
+            <p class="empty-state">Run an analysis to compare Before vs. After cost, token breakdown, and optimized JSON payload.</p>
+          </div>
+        </div>
+      </div>
+
+      <div id="panel-webhooks" role="tabpanel" aria-labelledby="tab-webhooks" class="tab-panel" hidden>
+        <div class="panel-toolbar">
+          <p class="muted-note">
+            Every warning/critical anomaly builds a Slack Block Kit or Discord Embed payload.
+          </p>
+          <button type="button" class="btn btn-secondary" id="test-webhook-btn">Send Test Alert</button>
+        </div>
+        <div id="webhooks-list" class="webhooks-list">
+          <p class="empty-state">No webhook dispatches recorded yet.</p>
+        </div>
+      </div>
+
+      <div id="panel-quickstart" role="tabpanel" aria-labelledby="tab-quickstart" class="tab-panel" hidden>
+        <div class="quickstart-grid">
+          <figure class="code-card copyable">
+            <figcaption id="py-sdk-cap">Python OpenAI SDK (1-line change)</figcaption>
+            <span class="copy">
+              <button type="button" class="copy-button" command="--copy" commandfor="py-sdk-code" aria-label="Copy Python SDK snippet">
+                <span class="copy-label">Copy</span>
+              </button>
+              <span class="tip" role="status"></span>
+            </span>
+            <pre role="region" aria-labelledby="py-sdk-cap" tabindex="0"><code id="py-sdk-code">from openai import OpenAI
+
+client = OpenAI(
+    api_key="YOUR_OPENAI_KEY",
+    base_url="http://127.0.0.1:8787/proxy/openai/v1",
+    default_headers={"X-Shadow-Service": "billing-agent", "X-Shadow-Env": "prod"},
+)</code></pre>
+          </figure>
+
+          <figure class="code-card copyable">
+            <figcaption id="curl-sdk-cap">Zero-Key Local Test via cURL (Mock Upstream)</figcaption>
+            <span class="copy">
+              <button type="button" class="copy-button" command="--copy" commandfor="curl-sdk-code" aria-label="Copy cURL snippet">
+                <span class="copy-label">Copy</span>
+              </button>
+              <span class="tip" role="status"></span>
+            </span>
+            <pre role="region" aria-labelledby="curl-sdk-cap" tabindex="0"><code id="curl-sdk-code">curl -X POST http://127.0.0.1:8787/proxy/openai/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "X-Shadow-Mode: mock" \
+  -H "X-Shadow-Service: checkout-copilot" \
+  -d '{"model":"gpt-4o","messages":[{"role":"user","content":"Classify order #91"}]}'</code></pre>
+          </figure>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Call & Prompt Inspector Modal -->
+  <dialog id="inspector-dialog" class="modal-dialog" closedby="any" aria-labelledby="inspector-title">
+    <div class="dialog-header">
+      <h2 id="inspector-title">API Call &amp; Optimization Breakdown</h2>
+      <button type="button" class="btn btn-ghost" id="close-inspector-btn" aria-label="Close call inspector">Close</button>
+    </div>
+    <div id="inspector-body" class="dialog-body"></div>
+  </dialog>
+
+  <!-- Settings & Thresholds Modal -->
+  <dialog id="settings-dialog" class="modal-dialog" closedby="any" aria-labelledby="settings-title">
+    <form id="settings-form" class="dialog-form">
+      <div class="dialog-header">
+        <h2 id="settings-title">Shadow API Guardrails &amp; Preferences</h2>
+        <button type="button" class="btn btn-ghost" id="close-settings-btn" aria-label="Close settings">Close</button>
+      </div>
+      <div class="dialog-body form-grid">
+        <div class="form-field">
+          <label for="cfg-theme">Appearance Theme</label>
+          <select id="cfg-theme" name="theme">
+            <option value="system">System default</option>
+            <option value="light">Light mode</option>
+            <option value="dark">Dark mode</option>
+          </select>
+        </div>
+        <div class="form-field">
+          <label for="cfg-webhook-format">Alert Webhook Format</label>
+          <select id="cfg-webhook-format" name="webhook_format">
+            <option value="slack">Slack (Block Kit)</option>
+            <option value="discord">Discord (Embed)</option>
+            <option value="generic">Generic JSON</option>
+          </select>
+        </div>
+        <div class="form-field form-field-full">
+          <label for="cfg-webhook-url">Webhook URL (optional — leaves blank for local preview log)</label>
+          <input id="cfg-webhook-url" name="webhook_url" type="url" placeholder="https://hooks.slack.com/services/...">
+        </div>
+        <div class="form-field">
+          <label for="cfg-loop-repeat">Rogue Loop Repeat Threshold (calls)</label>
+          <input id="cfg-loop-repeat" name="loop_repeat_threshold" type="number" min="2" max="100" required>
+        </div>
+        <div class="form-field">
+          <label for="cfg-loop-window">Loop Sliding Window (seconds)</label>
+          <input id="cfg-loop-window" name="loop_window_seconds" type="number" min="5" max="300" required>
+        </div>
+        <div class="form-field">
+          <label for="cfg-sys-bloat">System Prompt Bloat (tokens)</label>
+          <input id="cfg-sys-bloat" name="system_prompt_bloat_tokens" type="number" min="200" max="50000" required>
+        </div>
+        <div class="form-field">
+          <label for="cfg-hourly-warn">Hourly Burn Alert ($ USD/hr)</label>
+          <input id="cfg-hourly-warn" name="hourly_burn_warn_usd" type="number" step="0.5" min="0.5" required>
+        </div>
+        <div class="form-field">
+          <label for="cfg-daily-budget">Daily Hard Budget Cap ($ USD/day)</label>
+          <input id="cfg-daily-budget" name="daily_budget_usd" type="number" step="1" min="1" required>
+        </div>
+        <div class="form-field">
+          <label for="cfg-cache-ttl">Response Cache TTL (seconds)</label>
+          <input id="cfg-cache-ttl" name="cache_ttl_seconds" type="number" min="5" max="86400" required>
+        </div>
+        <div class="form-field checkbox-field">
+          <input id="cfg-default-mock" name="default_mock_mode" type="checkbox">
+          <label for="cfg-default-mock">Route all requests to local Mock Upstream by default</label>
+        </div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn btn-secondary" id="cancel-settings-btn">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save Configuration</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Live Toast Container & Centralized Screen Reader Announcer -->
+  <div id="toast-region" class="toast-region" role="region" aria-label="Notifications"></div>
+  <div id="live-announcer-polite" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+  <div id="live-announcer-assertive" class="visually-hidden" aria-live="assertive" aria-atomic="true"></div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

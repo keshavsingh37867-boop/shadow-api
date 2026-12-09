@@ -1,0 +1,16 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# Local SQLite telemetry databases
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Local overrides & OS junk
+shadow.config.json
+.env
+.DS_Store
