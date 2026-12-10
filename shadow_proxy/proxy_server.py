@@ -20,12 +20,14 @@ from urllib.parse import parse_qs, urlparse
 
 from shadow_proxy.alerts import AlertManager, EventBroadcaster
 from shadow_proxy.config import ProxyConfig
-from shadow_proxy.detector import AnomalyDetector
+from shadow_proxy.detector import AnomalyDetector, Finding
 from shadow_proxy.mock_upstream import MockUpstreamServer
 from shadow_proxy.optimizer import (
     CachedResponse,
     ResponseCache,
     build_optimization_plan,
+    build_semantic_signature,
+    extract_prompt_text,
     preview_prompt_optimization,
 )
 from shadow_proxy.pricing import (
@@ -34,6 +36,7 @@ from shadow_proxy.pricing import (
     estimate_tokens_from_text,
     extract_actual_usage,
 )
+from shadow_proxy.privacy import inspect_payload_privacy, scan_and_scrub_text
 from shadow_proxy.simulator import SCENARIOS, start_scenario_async
 from shadow_proxy.storage import TelemetryStore
 
@@ -150,7 +153,11 @@ class ShadowProxyRuntime:
         self.broadcaster = EventBroadcaster()
         self.detector = AnomalyDetector(config.thresholds)
         day_utc, spend_today = self.store.get_today_spend_usd()
-        self.detector.seed_daily_spend(day_utc, spend_today)
+        per_caller_today = self.store.get_today_spend_by_caller()
+        self.detector.seed_daily_spend(day_utc, spend_today, per_caller_today)
+        merged_budgets = {**self.store.get_service_budgets(), **config.service_budgets}
+        config.service_budgets = dict(merged_budgets)
+        self.detector.set_service_budgets(merged_budgets)
         self.alerts = AlertManager(config, self.store, self.broadcaster)
         self.cache = ResponseCache(max_entries=512)
         self.mock_server: MockUpstreamServer | None = None
@@ -356,6 +363,7 @@ def _make_handler(runtime: ShadowProxyRuntime) -> type[BaseHTTPRequestHandler]:
                 summary = runtime.store.get_dashboard_summary(window_minutes=max(5, min(1440, win)))
                 summary["config"] = runtime.config.to_dict()
                 summary["blocked_callers"] = runtime.detector.get_blocked_callers()
+                summary["service_budgets"] = runtime.detector.get_service_budgets()
                 summary["cache_stats"] = runtime.cache.stats()
                 summary["scenarios"] = SCENARIOS
                 self._send_json(200, summary)
@@ -403,8 +411,31 @@ def _make_handler(runtime: ShadowProxyRuntime) -> type[BaseHTTPRequestHandler]:
 
             if parsed_path == "/api/config":
                 runtime.config.update_from_dict(body)
+                if "service_budgets" in body:
+                    for k, v in runtime.config.service_budgets.items():
+                        runtime.store.set_service_budget(k, v)
+                    runtime.detector.set_service_budgets(runtime.config.service_budgets)
                 runtime.broadcaster.publish("config", runtime.config.to_dict())
                 self._send_json(200, runtime.config.to_dict())
+                return True
+
+            if parsed_path == "/api/services/budget":
+                caller = str(body.get("caller") or "").strip()
+                if not caller:
+                    self._send_json(400, {"error": "caller is required"})
+                    return True
+                raw_cap = body.get("daily_budget_usd")
+                cap = float(raw_cap) if raw_cap not in (None, "", 0, 0.0) else None
+                runtime.store.set_service_budget(caller, cap)
+                runtime.detector.set_service_budget(caller, cap)
+                runtime.config.service_budgets = runtime.detector.get_service_budgets()
+                runtime.broadcaster.publish(
+                    "service_budget", {"caller": caller, "daily_budget_usd": cap}
+                )
+                self._send_json(
+                    200,
+                    {"ok": True, "service_budgets": runtime.detector.get_service_budgets()},
+                )
                 return True
 
             if parsed_path.startswith("/api/alerts/") and parsed_path.endswith("/status"):
@@ -442,6 +473,16 @@ def _make_handler(runtime: ShadowProxyRuntime) -> type[BaseHTTPRequestHandler]:
                 if scenario_id not in SCENARIOS:
                     self._send_json(400, {"error": f"Unknown scenario '{scenario_id}'"})
                     return True
+                if scenario_id == "baseline_surge_demo":
+                    # Seed 5 calm 10s historical slices (~1 call/slice) so Z-score learns real baseline
+                    now = time.time()
+                    slice_sec = max(2, runtime.config.thresholds.baseline_slice_seconds)
+                    cur_slice = int(now // slice_sec)
+                    with runtime.detector._lock:
+                        b_slices = runtime.detector._baseline_slices["newsletter-worker"]
+                        b_slices.clear()
+                        for offset in range(5, 0, -1):
+                            b_slices.append([cur_slice - offset, 1])
                 proxy_base = f"http://127.0.0.1:{runtime.config.port}"
                 start_scenario_async(
                     proxy_base,
@@ -517,18 +558,54 @@ def _make_handler(runtime: ShadowProxyRuntime) -> type[BaseHTTPRequestHandler]:
                 except Exception:  # noqa: BLE001
                     body_json = None
 
-            token_analysis = analyze_llm_request_tokens(provider, upstream_path, body_json)
+            effective_pii_mode = (
+                "alert"
+                if runtime.config.mode == "audit" and runtime.config.pii_guard_mode == "redact"
+                else runtime.config.pii_guard_mode
+            )
+            privacy_res = inspect_payload_privacy(body_json, mode=effective_pii_mode)
+            working_body = privacy_res.scrubbed_body
+            working_raw_body = (
+                json.dumps(working_body).encode("utf-8")
+                if privacy_res.redacted and isinstance(working_body, dict)
+                else raw_body
+            )
+
+            token_analysis = analyze_llm_request_tokens(provider, upstream_path, working_body)
             report = runtime.detector.inspect_request(
                 caller=caller,
                 environment=environment,
                 provider=provider,
                 path=upstream_path,
-                body_json=body_json,
-                raw_body=raw_body,
+                body_json=working_body,
+                raw_body=working_raw_body,
                 token_analysis=token_analysis,
                 protection_mode=runtime.config.mode,
                 kill_switch_active=runtime.config.emergency_kill_switch,
             )
+
+            if privacy_res.has_leaks:
+                kinds = ", ".join(privacy_res.summary_labels())
+                action_msg = (
+                    "Outbound payload scrubbed before leaving your network."
+                    if privacy_res.redacted
+                    else "Detected in outbound prompt (enable auto-redact to scrub)."
+                )
+                report.findings.insert(
+                    0,
+                    Finding(
+                        rule_id="pii_secret_leak",
+                        category="privacy",
+                        severity=privacy_res.max_severity,
+                        title=f"Sensitive secret/PII detected ({kinds})",
+                        summary=f"Outbound prompt from '{caller}' contained sensitive patterns: {kinds}. {action_msg}",
+                        recommendation="Strip API keys, tokens, cards, and customer PII before calling external LLM APIs.",
+                    ),
+                )
+
+            safe_preview = token_analysis["prompt_preview"][: runtime.config.prompt_preview_chars]
+            if privacy_res.has_leaks and safe_preview:
+                safe_preview, _ = scan_and_scrub_text(safe_preview, redact=True)
 
             shadow_req_id = f"shd_{uuid.uuid4().hex[:12]}"
             start_ts = time.perf_counter()
@@ -562,17 +639,18 @@ def _make_handler(runtime: ShadowProxyRuntime) -> type[BaseHTTPRequestHandler]:
                     "estimated_waste_usd": sum(f.estimated_waste_usd for f in report.findings),
                     "efficiency_score": report.prompt_efficiency_score,
                     "cache_hit": False,
+                    "cache_match_type": "miss",
+                    "cache_similarity": 0.0,
+                    "baseline_z_score": report.baseline_z_score,
+                    "privacy_findings": privacy_res.summary_labels(),
+                    "privacy_redacted": privacy_res.redacted,
                     "optimization_applied": "",
                     "blocked": True,
                     "block_reason": report.block_reason,
                     "fingerprint": report.fingerprint,
                     "max_severity": report.max_severity(),
                     "findings": [f.to_dict() for f in report.findings],
-                    "prompt_preview": (
-                        token_analysis["prompt_preview"][: runtime.config.prompt_preview_chars]
-                        if runtime.config.store_prompt_preview
-                        else ""
-                    ),
+                    "prompt_preview": safe_preview if runtime.config.store_prompt_preview else "",
                     "headers": redact_headers(req_headers),
                 }
                 call_id = runtime.store.record_call(call_record)
@@ -597,20 +675,22 @@ def _make_handler(runtime: ShadowProxyRuntime) -> type[BaseHTTPRequestHandler]:
                         "X-Shadow-Request-Id": shadow_req_id,
                         "X-Shadow-Blocked": report.block_reason or "blocked",
                         "X-Shadow-Avoided-Usd": f"{avoided_usd:.6f}",
+                        "X-Shadow-Baseline-Z": f"{report.baseline_z_score:.2f}",
                         "X-Shadow-Efficiency-Score": str(report.prompt_efficiency_score),
                     },
                 )
                 return
 
-            # Active Response Cache check (bypassed in read-only audit mode)
+            # Active Response Cache check (never cache prompts with detected secrets/PII or in audit mode)
             cacheable = (
                 runtime.config.mode != "audit"
                 and runtime.config.auto_cache_enabled
+                and not privacy_res.has_leaks
                 and ResponseCache.is_cacheable(
                     method=self.command,
                     provider=provider,
                     is_llm=report.is_llm,
-                    body_json=body_json,
+                    body_json=working_body,
                     req_headers=req_headers,
                 )
             )
@@ -621,16 +701,36 @@ def _make_handler(runtime: ShadowProxyRuntime) -> type[BaseHTTPRequestHandler]:
                     method=self.command,
                     path=upstream_path,
                     model=report.model,
-                    body_json=body_json,
-                    raw_body=raw_body,
+                    body_json=working_body,
+                    raw_body=working_raw_body,
                 )
                 if cacheable
                 else ""
             )
+            sem_enabled = bool(
+                cacheable and runtime.config.semantic_cache_enabled and report.is_llm
+            )
+            sem_scope = (
+                f"{caller}|{provider}|{report.normalized_path}|{report.model or ''}"
+                if sem_enabled
+                else ""
+            )
+            sem_vec, sem_nums = (
+                build_semantic_signature(extract_prompt_text(working_body))
+                if sem_enabled
+                else ({}, frozenset())
+            )
             warning_header = ",".join(f.rule_id for f in report.findings)
 
             if cacheable and cache_key:
-                cached = runtime.cache.get(cache_key)
+                cached, match_type, sim_score = runtime.cache.lookup(
+                    cache_key,
+                    semantic_enabled=sem_enabled,
+                    semantic_scope=sem_scope,
+                    semantic_vec=sem_vec,
+                    semantic_nums=sem_nums,
+                    similarity_threshold=runtime.config.semantic_similarity_threshold,
+                )
                 if cached is not None:
                     latency_ms = (time.perf_counter() - start_ts) * 1000.0
                     saved_usd = round(cached.baseline_cost_usd, 6)
@@ -645,6 +745,13 @@ def _make_handler(runtime: ShadowProxyRuntime) -> type[BaseHTTPRequestHandler]:
                     report.projected_daily_burn_usd = proj_day
                     runtime.alerts.process_report(report)
 
+                    opt_label = (
+                        f"semantic_cache:{sim_score:.2f}"
+                        if match_type == "semantic"
+                        else "response_cache"
+                    )
+                    cache_hdr_val = "SEMANTIC-HIT" if match_type == "semantic" else "HIT"
+
                     self.send_response(cached.status_code)
                     for hk, hv in cached.headers:
                         if hk.lower() in _HOP_BY_HOP_HEADERS:
@@ -652,10 +759,13 @@ def _make_handler(runtime: ShadowProxyRuntime) -> type[BaseHTTPRequestHandler]:
                         self.send_header(hk, hv)
                     self.send_header("Content-Length", str(len(cached.body_bytes)))
                     self.send_header("X-Shadow-Request-Id", shadow_req_id)
-                    self.send_header("X-Shadow-Cache", "HIT")
+                    self.send_header("X-Shadow-Cache", cache_hdr_val)
+                    if match_type == "semantic":
+                        self.send_header("X-Shadow-Cache-Similarity", f"{sim_score:.3f}")
                     self.send_header("X-Shadow-Cost-Usd", "0.000000")
                     self.send_header("X-Shadow-Saved-Usd", f"{saved_usd:.6f}")
-                    self.send_header("X-Shadow-Optimized", "response_cache")
+                    self.send_header("X-Shadow-Optimized", opt_label)
+                    self.send_header("X-Shadow-Baseline-Z", f"{report.baseline_z_score:.2f}")
                     self.send_header("X-Shadow-Efficiency-Score", str(report.prompt_efficiency_score))
                     if warning_header:
                         self.send_header("X-Shadow-Warning", warning_header)
@@ -687,17 +797,18 @@ def _make_handler(runtime: ShadowProxyRuntime) -> type[BaseHTTPRequestHandler]:
                         "estimated_waste_usd": 0.0,
                         "efficiency_score": report.prompt_efficiency_score,
                         "cache_hit": True,
-                        "optimization_applied": "response_cache",
+                        "cache_match_type": match_type,
+                        "cache_similarity": sim_score,
+                        "baseline_z_score": report.baseline_z_score,
+                        "privacy_findings": [],
+                        "privacy_redacted": False,
+                        "optimization_applied": opt_label,
                         "blocked": False,
                         "block_reason": None,
                         "fingerprint": report.fingerprint,
                         "max_severity": report.max_severity(),
                         "findings": [f.to_dict() for f in report.findings],
-                        "prompt_preview": (
-                            token_analysis["prompt_preview"][: runtime.config.prompt_preview_chars]
-                            if runtime.config.store_prompt_preview
-                            else ""
-                        ),
+                        "prompt_preview": safe_preview if runtime.config.store_prompt_preview else "",
                         "headers": redact_headers(req_headers),
                     }
                     call_id = runtime.store.record_call(call_record)
@@ -709,15 +820,18 @@ def _make_handler(runtime: ShadowProxyRuntime) -> type[BaseHTTPRequestHandler]:
             opt_plan = build_optimization_plan(
                 provider=provider,
                 path=upstream_path,
-                body_json=body_json,
-                raw_body=raw_body,
+                body_json=working_body,
+                raw_body=working_raw_body,
                 token_analysis=token_analysis,
                 report=report,
                 config=runtime.config,
             )
             forward_raw_body = opt_plan.modified_raw_body
             executed_model = opt_plan.executed_model
-            opt_tag = opt_plan.summary_tag()
+            opt_tags = list(opt_plan.optimizations_applied)
+            if privacy_res.redacted:
+                opt_tags.append("pii_redacted")
+            opt_tag = ",".join(opt_tags)
 
             # Forward upstream over HTTP or HTTPS
             parsed_base = urlparse(target_base)
@@ -858,10 +972,10 @@ def _make_handler(runtime: ShadowProxyRuntime) -> type[BaseHTTPRequestHandler]:
                         if status_code < 500 and status_code != 429
                         else 0.0
                     )
-                    if opt_tag and status_code < 400:
+                    if opt_plan.optimizations_applied and status_code < 400:
                         saved_usd = max(0.0, round(baseline_cost - actual_cost, 6))
 
-                    if cacheable and cache_key and status_code == 200 and not opt_tag:
+                    if cacheable and cache_key and status_code == 200:
                         runtime.cache.put(
                             CachedResponse(
                                 cache_key=cache_key,
@@ -874,22 +988,9 @@ def _make_handler(runtime: ShadowProxyRuntime) -> type[BaseHTTPRequestHandler]:
                                 baseline_cost_usd=max(baseline_cost, actual_cost),
                                 created_at=time.time(),
                                 expires_at=time.time() + runtime.config.cache_ttl_seconds,
-                            )
-                        )
-                    elif cacheable and cache_key and status_code == 200 and opt_tag:
-                        # Cache the optimized cheap response too, attributing unoptimized baseline as future cache savings
-                        runtime.cache.put(
-                            CachedResponse(
-                                cache_key=cache_key,
-                                status_code=status_code,
-                                headers=resp_headers,
-                                body_bytes=resp_bytes,
-                                model=executed_model,
-                                input_tokens=in_tok,
-                                output_tokens=out_tok,
-                                baseline_cost_usd=max(baseline_cost, actual_cost),
-                                created_at=time.time(),
-                                expires_at=time.time() + runtime.config.cache_ttl_seconds,
+                                semantic_scope=sem_scope,
+                                semantic_vec=sem_vec,
+                                semantic_nums=sem_nums,
                             )
                         )
 
@@ -910,6 +1011,13 @@ def _make_handler(runtime: ShadowProxyRuntime) -> type[BaseHTTPRequestHandler]:
                     if executed_model and executed_model != report.model:
                         self.send_header("X-Shadow-Original-Model", report.model or "")
                         self.send_header("X-Shadow-Executed-Model", executed_model)
+                    if privacy_res.has_leaks:
+                        priv_label = "redacted" if privacy_res.redacted else "detected"
+                        self.send_header(
+                            "X-Shadow-Privacy",
+                            f"{priv_label} ({','.join(privacy_res.summary_labels())})",
+                        )
+                    self.send_header("X-Shadow-Baseline-Z", f"{report.baseline_z_score:.2f}")
                     self.send_header("X-Shadow-Efficiency-Score", str(report.prompt_efficiency_score))
                     if warning_header:
                         self.send_header("X-Shadow-Warning", warning_header)
@@ -985,17 +1093,18 @@ def _make_handler(runtime: ShadowProxyRuntime) -> type[BaseHTTPRequestHandler]:
                     "estimated_waste_usd": sum(f.estimated_waste_usd for f in report.findings),
                     "efficiency_score": report.prompt_efficiency_score,
                     "cache_hit": False,
+                    "cache_match_type": "miss",
+                    "cache_similarity": 0.0,
+                    "baseline_z_score": report.baseline_z_score,
+                    "privacy_findings": privacy_res.summary_labels(),
+                    "privacy_redacted": privacy_res.redacted,
                     "optimization_applied": opt_tag,
                     "blocked": False,
                     "block_reason": None,
                     "fingerprint": report.fingerprint,
                     "max_severity": report.max_severity(),
                     "findings": [f.to_dict() for f in report.findings],
-                    "prompt_preview": (
-                        token_analysis["prompt_preview"][: runtime.config.prompt_preview_chars]
-                        if runtime.config.store_prompt_preview
-                        else ""
-                    ),
+                    "prompt_preview": safe_preview if runtime.config.store_prompt_preview else "",
                     "headers": redact_headers(req_headers),
                 }
                 call_id = runtime.store.record_call(call_record)

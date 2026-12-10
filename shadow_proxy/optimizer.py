@@ -5,11 +5,120 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
+import re
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import asdict, dataclass, field
 from typing import Any
+
+_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "can",
+        "could",
+        "do",
+        "for",
+        "from",
+        "give",
+        "how",
+        "i",
+        "in",
+        "is",
+        "it",
+        "me",
+        "my",
+        "of",
+        "on",
+        "or",
+        "our",
+        "please",
+        "show",
+        "tell",
+        "that",
+        "the",
+        "this",
+        "to",
+        "us",
+        "we",
+        "what",
+        "with",
+        "would",
+        "you",
+        "your",
+    }
+)
+_WORD_RE = re.compile(r"[a-z0-9_]+")
+_NUM_RE = re.compile(r"\b\d+\b")
+
+
+def extract_prompt_text(body_json: dict[str, Any] | None) -> str:
+    """Flatten LLM prompt fields into plain text for semantic similarity fingerprinting."""
+    if not isinstance(body_json, dict):
+        return ""
+    parts: list[str] = []
+
+    def _collect(val: Any) -> None:
+        if isinstance(val, str):
+            parts.append(val)
+        elif isinstance(val, list):
+            for item in val:
+                _collect(item)
+        elif isinstance(val, dict):
+            if "text" in val and isinstance(val["text"], str):
+                parts.append(val["text"])
+            elif "content" in val:
+                _collect(val["content"])
+            elif "parts" in val:
+                _collect(val["parts"])
+
+    for key in ("system", "systemInstruction", "messages", "contents", "prompt", "input"):
+        if key in body_json:
+            _collect(body_json[key])
+    return " ".join(parts).strip()
+
+
+def build_semantic_signature(text: str) -> tuple[dict[str, float], frozenset[str]]:
+    """Compute an L2-normalized sparse vector (words + char 4-grams) and exact numeric anchors."""
+    lowered = text.lower().strip()
+    if not lowered:
+        return {}, frozenset()
+    nums = frozenset(_NUM_RE.findall(lowered))
+    raw_words = _WORD_RE.findall(lowered)
+    content_words = [w for w in raw_words if w not in _STOPWORDS]
+    if not content_words:
+        content_words = raw_words
+
+    counts: Counter[str] = Counter()
+    for w in content_words:
+        counts[f"w:{w}"] += 2.0
+        if len(w) >= 4:
+            for idx in range(len(w) - 3):
+                counts[f"c:{w[idx : idx + 4]}"] += 0.6
+    for i in range(len(content_words) - 1):
+        counts[f"b:{content_words[i]}_{content_words[i + 1]}"] += 1.2
+
+    norm = math.sqrt(sum(v * v for v in counts.values()))
+    if norm <= 0.0:
+        return {}, nums
+    return {k: v / norm for k, v in counts.items()}, nums
+
+
+def cosine_similarity(vec_a: dict[str, float], vec_b: dict[str, float]) -> float:
+    """Compute cosine similarity between two L2-normalized sparse term vectors."""
+    if not vec_a or not vec_b:
+        return 0.0
+    if len(vec_a) > len(vec_b):
+        vec_a, vec_b = vec_b, vec_a
+    return sum(val * vec_b[k] for k, val in vec_a.items() if k in vec_b)
 
 from shadow_proxy.config import ProxyConfig
 from shadow_proxy.detector import PreflightReport, normalize_path
@@ -35,15 +144,20 @@ class CachedResponse:
     created_at: float
     expires_at: float
     hit_count: int = 0
+    semantic_scope: str = ""
+    semantic_vec: dict[str, float] = field(default_factory=dict)
+    semantic_nums: frozenset[str] = field(default_factory=frozenset)
 
 
 class ResponseCache:
-    """Thread-safe in-memory LRU + TTL cache for deterministic LLM and Cloud API responses."""
+    """Thread-safe in-memory LRU + TTL cache with optional semantic near-duplicate matching."""
 
     def __init__(self, max_entries: int = 512) -> None:
         self.max_entries = max(1, max_entries)
         self._lock = threading.Lock()
         self._entries: OrderedDict[str, CachedResponse] = OrderedDict()
+        self._exact_hits: int = 0
+        self._semantic_hits: int = 0
 
     @staticmethod
     def build_key(
@@ -117,8 +231,63 @@ class ResponseCache:
                 del self._entries[key]
                 return None
             entry.hit_count += 1
+            self._exact_hits += 1
             self._entries.move_to_end(key)
             return entry
+
+    def lookup(
+        self,
+        key: str,
+        *,
+        semantic_enabled: bool = False,
+        semantic_scope: str = "",
+        semantic_vec: dict[str, float] | None = None,
+        semantic_nums: frozenset[str] = frozenset(),
+        similarity_threshold: float = 0.86,
+        now: float | None = None,
+    ) -> tuple[CachedResponse | None, str, float]:
+        """Look up exact key first, then fall back to semantic cosine similarity within scope."""
+        ts = now if now is not None else time.time()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                if ts > entry.expires_at:
+                    del self._entries[key]
+                else:
+                    entry.hit_count += 1
+                    self._exact_hits += 1
+                    self._entries.move_to_end(key)
+                    return entry, "exact", 1.0
+
+            if not semantic_enabled or not semantic_vec or not semantic_scope:
+                return None, "miss", 0.0
+
+            best_entry: CachedResponse | None = None
+            best_score = 0.0
+            expired_keys: list[str] = []
+            for k, cand in reversed(self._entries.items()):
+                if ts > cand.expires_at:
+                    expired_keys.append(k)
+                    continue
+                if cand.semantic_scope != semantic_scope:
+                    continue
+                if cand.semantic_nums != semantic_nums:
+                    continue
+                score = cosine_similarity(semantic_vec, cand.semantic_vec)
+                if score >= similarity_threshold and score > best_score:
+                    best_score = score
+                    best_entry = cand
+
+            for k in expired_keys:
+                del self._entries[k]
+
+            if best_entry is not None:
+                best_entry.hit_count += 1
+                self._semantic_hits += 1
+                self._entries.move_to_end(best_entry.cache_key)
+                return best_entry, "semantic", round(best_score, 3)
+
+            return None, "miss", 0.0
 
     def put(self, entry: CachedResponse) -> None:
         with self._lock:
@@ -130,6 +299,8 @@ class ResponseCache:
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._exact_hits = 0
+            self._semantic_hits = 0
 
     def stats(self) -> dict[str, int]:
         now = time.time()
@@ -140,6 +311,8 @@ class ResponseCache:
             return {
                 "cached_entries": len(self._entries),
                 "total_cache_hits": sum(v.hit_count for v in self._entries.values()),
+                "exact_hits": self._exact_hits,
+                "semantic_hits": self._semantic_hits,
             }
 
 

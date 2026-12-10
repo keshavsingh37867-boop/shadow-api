@@ -25,15 +25,19 @@ Early-stage startups integrate OpenAI, Anthropic, Gemini, Stripe, Google Maps, a
    - Breaks prompts into `system`, `history`, `user`, and `tools` token budgets.
    - Flags `system_prompt_bloat` (missing prompt caching), `unbounded_context_history` (quadratic $O(N^2)$ turn growth), `model_overprovisioning` (flagship models on trivial short prompts), `tool_schema_bloat`, and `unbounded_max_tokens`, complete with estimated monthly savings and code fix snippets.
 4. **Active Cost-Saving Engine (Auto-Pilot)**
-   - **Smart Response Cache:** Serves deterministic repeat LLM and Cloud API calls in ~1ms at `$0.00` upstream cost (`X-Shadow-Cache: HIT`).
-   - **Auto-Downgrade Trivial Prompts:** Automatically routes small classification/extraction calls from flagship models (`gpt-4o`, `claude-3-7-sonnet`, `gemini-2.5-pro`) down to mini/flash equivalents (`gpt-4o-mini`, `claude-3-5-haiku`, `gemini-2.5-flash`) with live `Before -> After` savings tracking.
+   - **Smart & Semantic Response Cache:** Serves both exact repeats (`X-Shadow-Cache: HIT`) and paraphrased near-duplicate LLM prompts via cosine similarity with numeric entity safety (`X-Shadow-Cache: SEMANTIC-HIT`) in ~1ms at `$0.00` upstream cost.
+   - **Auto-Downgrade Trivial Prompts:** Automatically routes small classification/extraction calls from flagship models (`gpt-4o`, `claude-3-7-sonnet`, `gemini-2.5-pro`, `o1`, etc.) down to mini/flash equivalents (`gpt-4o-mini`, `claude-3-5-haiku`, `gemini-2.5-flash`) with live `Before -> After` savings tracking.
    - **Token & History Guardrails:** Injects safe `max_tokens` limits on unbounded flagship calls and optionally trims runaway conversation history.
    - **Read-Only Audit Guarantee:** Switching to `audit` mode bypasses all request mutations and cache overrides.
-5. **Live Developer Dashboard, Kill Switch & Prompt Sandbox**
+5. **Smart Intelligence & Privacy Guard (v3)**
+   - **Adaptive Baseline Z-Score Spike Detection (`baseline_spike`):** Learns each service's rolling call-rate baseline and catches sudden multi-sigma bursts even below static RPM thresholds.
+   - **Per-Service Daily Quotas:** Set individual daily USD budgets per microservice (`POST /api/services/budget` or in the Top Callers panel) to isolate runaway agents without halting healthy services.
+   - **Outbound Secret & PII Leak Guard (`pii_secret_leak`):** Scans LLM prompts for AWS access keys, API secret tokens, private keys, JWTs, Luhn-validated payment cards, SSNs, and emails, alerting developers and auto-scrubbing sensitive payloads before they leave your network (`X-Shadow-Privacy: redacted`).
+6. **Live Developer Dashboard, Kill Switch & Prompt Sandbox**
    - **Dollars Saved vs. Spent** KPI strip, dual-bar timeline chart, and CSV telemetry export (`/api/export/calls.csv`).
    - **Emergency Kill Switch** (`emergency_kill_switch`) and **Enforce (`HTTP 429`)** circuit breaker.
    - **Interactive Prompt Optimizer Sandbox** to test any prompt before deploying and preview exact monthly savings.
-   - Built-in **Mock Upstream Server** (`127.0.0.1:8788`) and **7 Incident & Savings Simulators** requiring zero external API keys.
+   - Built-in **Mock Upstream Server** (`127.0.0.1:8788`) and **10 Incident, Privacy & Savings Simulators** requiring zero external API keys.
 
 ---
 

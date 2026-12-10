@@ -113,6 +113,12 @@ class TelemetryStore:
                     payload_json TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_webhooks_ts ON webhook_logs(ts DESC);
+
+                CREATE TABLE IF NOT EXISTS service_budgets (
+                    caller TEXT PRIMARY KEY,
+                    daily_budget_usd REAL NOT NULL,
+                    updated_ts REAL NOT NULL
+                );
                 """
             )
             # Safe forward migration for pre-existing SQLite DB files
@@ -126,6 +132,11 @@ class TelemetryStore:
                 "avoided_usd": "REAL NOT NULL DEFAULT 0.0",
                 "cache_hit": "INTEGER NOT NULL DEFAULT 0",
                 "optimization_applied": "TEXT NOT NULL DEFAULT ''",
+                "cache_match_type": "TEXT NOT NULL DEFAULT 'miss'",
+                "cache_similarity": "REAL NOT NULL DEFAULT 0.0",
+                "baseline_z_score": "REAL NOT NULL DEFAULT 0.0",
+                "privacy_findings_json": "TEXT NOT NULL DEFAULT '[]'",
+                "privacy_redacted": "INTEGER NOT NULL DEFAULT 0",
             }
             for col_name, col_def in migrations.items():
                 if col_name not in existing_cols:
@@ -156,10 +167,12 @@ class TelemetryStore:
                     normalized_path, model, original_model, is_llm, status_code, latency_ms,
                     input_tokens, output_tokens, cached_tokens, system_tokens,
                     history_tokens, tools_tokens, cost_usd, saved_usd, avoided_usd,
-                    estimated_waste_usd, efficiency_score, cache_hit, optimization_applied,
+                    estimated_waste_usd, efficiency_score, cache_hit, cache_match_type,
+                    cache_similarity, baseline_z_score, privacy_findings_json,
+                    privacy_redacted, optimization_applied,
                     blocked, block_reason, fingerprint, max_severity, findings_json,
                     prompt_preview, headers_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ts,
@@ -187,6 +200,11 @@ class TelemetryStore:
                     float(record.get("estimated_waste_usd", 0.0)),
                     int(record.get("efficiency_score", 100)),
                     1 if record.get("cache_hit") else 0,
+                    str(record.get("cache_match_type") or "miss"),
+                    round(float(record.get("cache_similarity", 0.0)), 3),
+                    round(float(record.get("baseline_z_score", 0.0)), 2),
+                    json.dumps(record.get("privacy_findings", [])),
+                    1 if record.get("privacy_redacted") else 0,
                     str(record.get("optimization_applied") or ""),
                     1 if record.get("blocked") else 0,
                     record.get("block_reason"),
@@ -209,6 +227,42 @@ class TelemetryStore:
                 (today,),
             ).fetchone()
             return today, float(row["total"] if row else 0.0)
+
+    def get_today_spend_by_caller(self) -> dict[str, float]:
+        """Return today's cumulative spend grouped by service caller."""
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT caller, COALESCE(SUM(cost_usd), 0.0) AS total FROM api_calls WHERE day_utc = ? AND blocked = 0 GROUP BY caller",
+                (today,),
+            ).fetchall()
+            return {str(r["caller"]): float(r["total"]) for r in rows}
+
+    def get_service_budgets(self) -> dict[str, float]:
+        """Return configured per-service daily USD budget caps."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT caller, daily_budget_usd FROM service_budgets ORDER BY caller"
+            ).fetchall()
+            return {str(r["caller"]): float(r["daily_budget_usd"]) for r in rows}
+
+    def set_service_budget(self, caller: str, daily_budget_usd: float | None) -> None:
+        """Persist or clear a daily USD budget cap for a caller service."""
+        with self._lock:
+            if daily_budget_usd is None or daily_budget_usd <= 0:
+                self._conn.execute("DELETE FROM service_budgets WHERE caller = ?", (caller,))
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO service_budgets (caller, daily_budget_usd, updated_ts)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(caller) DO UPDATE SET
+                        daily_budget_usd = excluded.daily_budget_usd,
+                        updated_ts = excluded.updated_ts
+                    """,
+                    (caller, float(daily_budget_usd), time.time()),
+                )
+            self._conn.commit()
 
     def upsert_alert(self, alert: dict[str, Any], cooldown_seconds: int) -> tuple[int, bool]:
         """Insert an alert or increment an existing open alert inside its cooldown window.
@@ -351,9 +405,11 @@ class TelemetryStore:
             item = dict(row)
             item["findings"] = json.loads(item.pop("findings_json", "[]"))
             item["headers"] = json.loads(item.pop("headers_json", "{}"))
+            item["privacy_findings"] = json.loads(item.pop("privacy_findings_json", "[]"))
             item["is_llm"] = bool(item["is_llm"])
             item["blocked"] = bool(item["blocked"])
             item["cache_hit"] = bool(item.get("cache_hit"))
+            item["privacy_redacted"] = bool(item.get("privacy_redacted"))
             results.append(item)
         return results
 
@@ -402,6 +458,8 @@ class TelemetryStore:
                     COALESCE(SUM(saved_usd), 0.0) AS window_saved_usd,
                     COALESCE(SUM(avoided_usd), 0.0) AS window_avoided_usd,
                     COALESCE(SUM(cache_hit), 0) AS cache_hits,
+                    COALESCE(SUM(CASE WHEN cache_match_type = 'semantic' THEN 1 ELSE 0 END), 0) AS semantic_cache_hits,
+                    COALESCE(SUM(privacy_redacted), 0) AS privacy_redactions,
                     COALESCE(SUM(CASE WHEN optimization_applied != '' THEN 1 ELSE 0 END), 0) AS optimized_calls,
                     COALESCE(SUM(CASE WHEN blocked = 1 THEN 1 ELSE 0 END), 0) AS blocked_calls,
                     COALESCE(SUM(estimated_waste_usd), 0.0) AS estimated_waste_usd,
@@ -537,6 +595,8 @@ class TelemetryStore:
             "today_spend_usd": round(float(today_row["spend"]), 5),
             "today_saved_usd": round(float(today_row["saved_total"]), 5),
             "cache_hits": cache_hits,
+            "semantic_cache_hits": int(totals["semantic_cache_hits"]),
+            "privacy_redactions": int(totals["privacy_redactions"]),
             "cache_hit_rate": round((cache_hits / total_calls) * 100.0, 1) if total_calls > 0 else 0.0,
             "optimized_calls": int(totals["optimized_calls"]),
             "projected_hourly_usd": projected_hourly,
@@ -580,6 +640,9 @@ class TelemetryStore:
                 "saved_usd",
                 "avoided_usd",
                 "cache_hit",
+                "cache_match_type",
+                "baseline_z_score",
+                "privacy_redacted",
                 "optimization_applied",
                 "blocked",
                 "block_reason",
@@ -606,6 +669,9 @@ class TelemetryStore:
                     c.get("saved_usd", 0.0),
                     c.get("avoided_usd", 0.0),
                     int(bool(c.get("cache_hit"))),
+                    _csv_safe(c.get("cache_match_type", "miss")),
+                    c.get("baseline_z_score", 0.0),
+                    int(bool(c.get("privacy_redacted"))),
                     _csv_safe(c.get("optimization_applied", "")),
                     int(bool(c["blocked"])),
                     _csv_safe(c.get("block_reason") or ""),

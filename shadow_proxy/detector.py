@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import statistics
 import threading
 import time
 from collections import defaultdict, deque
@@ -76,6 +77,8 @@ class PreflightReport:
     projected_daily_burn_usd: float = 0.0
     loop_repeat_count: int = 1
     caller_rpm: int = 1
+    baseline_z_score: float = 0.0
+    baseline_mean_slice_calls: float = 0.0
     findings: list[Finding] = field(default_factory=list)
 
     def max_severity(self) -> str:
@@ -159,14 +162,40 @@ class AnomalyDetector:
         self._spend_events: deque[tuple[float, float]] = deque()  # (timestamp, usd)
         self._daily_spend_usd: float = 0.0
         self._daily_spend_day: str = ""
+        self._service_daily_spend: dict[str, float] = defaultdict(float)
+        self._service_budgets: dict[str, float] = {}
+        self._baseline_slices: dict[str, deque[list[int]]] = defaultdict(lambda: deque(maxlen=36))
         self._blocked_callers: set[str] = set()
         self._muted_fingerprints: set[str] = set()
 
-    def seed_daily_spend(self, day_utc: str, total_usd: float) -> None:
-        """Seed today's cumulative spend from persistent storage on startup."""
+    def seed_daily_spend(
+        self, day_utc: str, total_usd: float, per_caller_usd: dict[str, float] | None = None
+    ) -> None:
+        """Seed today's global and per-service spend from persistent storage on startup."""
         with self._lock:
             self._daily_spend_day = day_utc
             self._daily_spend_usd = max(0.0, float(total_usd))
+            self._service_daily_spend.clear()
+            if per_caller_usd:
+                for caller, amt in per_caller_usd.items():
+                    self._service_daily_spend[caller] = max(0.0, float(amt))
+
+    def set_service_budget(self, caller: str, daily_budget_usd: float | None) -> None:
+        with self._lock:
+            if daily_budget_usd is None or daily_budget_usd <= 0:
+                self._service_budgets.pop(caller, None)
+            else:
+                self._service_budgets[caller] = float(daily_budget_usd)
+
+    def set_service_budgets(self, budgets: dict[str, float]) -> None:
+        with self._lock:
+            self._service_budgets = {
+                str(k): float(v) for k, v in budgets.items() if float(v) > 0
+            }
+
+    def get_service_budgets(self) -> dict[str, float]:
+        with self._lock:
+            return dict(self._service_budgets)
 
     def set_caller_blocked(self, caller: str, blocked: bool) -> None:
         with self._lock:
@@ -195,6 +224,8 @@ class AnomalyDetector:
             self._system_hash_hits.clear()
             self._spend_events.clear()
             self._daily_spend_usd = 0.0
+            self._service_daily_spend.clear()
+            self._baseline_slices.clear()
             self._blocked_callers.clear()
             self._muted_fingerprints.clear()
 
@@ -279,6 +310,34 @@ class AnomalyDetector:
             if self._daily_spend_day != today:
                 self._daily_spend_day = today
                 self._daily_spend_usd = 0.0
+                self._service_daily_spend.clear()
+
+            # Adaptive baseline slice tracking per caller
+            slice_sec = max(2, int(self.thresholds.baseline_slice_seconds))
+            cur_slice = int(ts // slice_sec)
+            b_slices = self._baseline_slices[caller]
+            if b_slices and b_slices[-1][0] == cur_slice:
+                b_slices[-1][1] += 1
+            else:
+                if b_slices:
+                    last_slice = b_slices[-1][0]
+                    gap = min(cur_slice - last_slice - 1, 6)
+                    for g in range(1, max(0, gap) + 1):
+                        b_slices.append([last_slice + g, 0])
+                b_slices.append([cur_slice, 1])
+
+            cur_slice_count = b_slices[-1][1]
+            hist_counts = [entry[1] for entry in list(b_slices)[:-1]]
+            baseline_z = 0.0
+            baseline_mean = 0.0
+            if len(hist_counts) >= self.thresholds.baseline_min_slices:
+                baseline_mean = statistics.fmean(hist_counts)
+                std = statistics.pstdev(hist_counts) if len(hist_counts) > 1 else 0.0
+                eff_std = max(std, 0.5)
+                baseline_z = round((cur_slice_count - baseline_mean) / eff_std, 2)
+
+            service_cap = self._service_budgets.get(caller)
+            service_spend_so_far = self._service_daily_spend.get(caller, 0.0)
 
             if kill_switch_active:
                 blocked = True
@@ -644,6 +703,69 @@ class AnomalyDetector:
                 )
             )
 
+        # 3b. Adaptive Baseline Z-Score Surge (catches sudden spikes relative to service's normal rate)
+        if (
+            not is_muted
+            and baseline_z >= self.thresholds.baseline_zscore_threshold
+            and cur_slice_count >= self.thresholds.baseline_min_calls_in_slice
+            and cur_slice_count >= max(2.5 * baseline_mean, 4.0)
+        ):
+            is_crit_z = baseline_z >= 5.0
+            findings.append(
+                Finding(
+                    rule_id="baseline_spike",
+                    category="loop",
+                    severity="critical" if is_crit_z else "high",
+                    title=f"Adaptive baseline surge ({baseline_z:.1f}σ above '{caller}' norm)",
+                    summary=(
+                        f"'{caller}' jumped to {cur_slice_count} calls in {self.thresholds.baseline_slice_seconds}s "
+                        f"(learned baseline: {baseline_mean:.1f}/slice, z={baseline_z:.1f})."
+                    ),
+                    recommendation=(
+                        "Investigate sudden traffic divergence on this service; enable 'enforce' mode "
+                        "or set a strict per-service daily cap."
+                    ),
+                    estimated_waste_usd=round(cur_slice_count * est_typical_cost * 0.5, 5),
+                )
+            )
+
+        # 6b. Per-Service Daily Budget Cap
+        if service_cap is not None and service_cap > 0:
+            if service_spend_so_far >= service_cap:
+                findings.append(
+                    Finding(
+                        rule_id="service_budget_exceeded",
+                        category="budget",
+                        severity="critical",
+                        title=f"Service '{caller}' budget exhausted (${service_spend_so_far:.3f} / ${service_cap:.2f})",
+                        summary=(
+                            f"Service '{caller}' spent ${service_spend_so_far:.4f} today, hitting its "
+                            f"per-service quota of ${service_cap:.2f}/day."
+                        ),
+                        recommendation="Pause this service or raise its service quota in Top Callers.",
+                        estimated_waste_usd=round(max(0.0, service_spend_so_far - service_cap), 4),
+                    )
+                )
+                if protection_mode == "enforce" and not blocked:
+                    blocked = True
+                    block_reason = "service_budget_exceeded"
+                    block_detail = f"Service '{caller}' exceeded its ${service_cap:.2f}/day quota."
+                    retry_after = 300
+            elif service_spend_so_far >= service_cap * 0.8:
+                findings.append(
+                    Finding(
+                        rule_id="service_budget_warning",
+                        category="budget",
+                        severity="high",
+                        title=f"Service '{caller}' nearing daily quota ({int((service_spend_so_far / service_cap) * 100)}%)",
+                        summary=(
+                            f"Service '{caller}' has consumed ${service_spend_so_far:.4f} of its "
+                            f"${service_cap:.2f}/day limit."
+                        ),
+                        recommendation="Review recent prompt efficiency or throttle non-critical jobs.",
+                    )
+                )
+
         if daily_spend_so_far >= self.thresholds.daily_budget_usd:
             findings.append(
                 Finding(
@@ -693,6 +815,8 @@ class AnomalyDetector:
             projected_daily_burn_usd=projected_daily,
             loop_repeat_count=loop_count,
             caller_rpm=caller_rpm,
+            baseline_z_score=baseline_z,
+            baseline_mean_slice_calls=round(baseline_mean, 2),
             findings=findings,
         )
 
@@ -713,7 +837,9 @@ class AnomalyDetector:
             if self._daily_spend_day != today:
                 self._daily_spend_day = today
                 self._daily_spend_usd = 0.0
+                self._service_daily_spend.clear()
             self._daily_spend_usd += max(0.0, cost_usd)
+            self._service_daily_spend[caller] += max(0.0, cost_usd)
             if cost_usd > 0:
                 self._spend_events.append((ts, cost_usd))
 

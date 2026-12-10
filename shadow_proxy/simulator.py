@@ -39,6 +39,18 @@ SCENARIOS: dict[str, dict[str, str]] = {
         "name": "Active Savings Showcase",
         "description": "Sends trivial gpt-4o/Claude prompts + repeat lookups to showcase auto-downgrade & cache savings.",
     },
+    "semantic_cache_demo": {
+        "name": "Semantic Near-Duplicate Cache",
+        "description": "Sends paraphrased prompts (zero-cost semantic hit) plus a distinct numeric ID prompt (safe miss).",
+    },
+    "pii_leak_demo": {
+        "name": "PII & Secret Leak Guard",
+        "description": "Sends AWS key, API token, credit card, and email in a prompt to trigger leak alerting & outbound redaction.",
+    },
+    "baseline_surge_demo": {
+        "name": "Adaptive Baseline Z-Score Surge",
+        "description": "Contrasts 7 rapid distinct calls against a learned 1-call/slice service baseline to trigger Z-score spike alert.",
+    },
 }
 
 
@@ -237,6 +249,64 @@ def run_scenario(proxy_base_url: str, scenario_id: str) -> dict[str, Any]:
             )
             outcomes.append({"call": i + 1, "status": code, "blocked": code == 429})
             time.sleep(0.05)
+
+    elif scenario_id == "semantic_cache_demo":
+        prompts = [
+            "Summarize Q4 enterprise customer churn drivers and top retention actions.",
+            "Please give me a summary of Q4 enterprise customer churn drivers and top retention actions.",
+            "Summarize enterprise customer churn drivers in Q4 and top retention actions.",
+            "Summarize Q4 enterprise customer churn drivers for account 402.",
+        ]
+        for idx, text in enumerate(prompts):
+            code, _ = _post_proxy(
+                proxy_base_url,
+                "/proxy/openai/v1/chat/completions",
+                {
+                    "model": "gpt-4o",
+                    "max_tokens": 220,
+                    "messages": [{"role": "user", "content": text}],
+                },
+                {"X-Shadow-Service": "doc-summarizer", "X-Shadow-Env": "prod"},
+            )
+            outcomes.append({"prompt_idx": idx + 1, "status": code})
+            time.sleep(0.06)
+
+    elif scenario_id == "pii_leak_demo":
+        fake_card = "4111 1111 1111 1111"
+        code, _ = _post_proxy(
+            proxy_base_url,
+            "/proxy/openai/v1/chat/completions",
+            {
+                "model": "gpt-4o-mini",
+                "max_tokens": 120,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Debug billing error for alice@acme.io using card {fake_card}, "
+                            "AWS key AKIAIOSFODNN7EXAMPLE and token sk-proj-demo1234567890abcdef"
+                        ),
+                    }
+                ],
+            },
+            {"X-Shadow-Service": "support-debugger", "X-Shadow-Env": "prod"},
+        )
+        outcomes.append({"status": code})
+
+    elif scenario_id == "baseline_surge_demo":
+        for i in range(7):
+            code, _ = _post_proxy(
+                proxy_base_url,
+                "/proxy/openai/v1/chat/completions",
+                {
+                    "model": "gpt-4o-mini",
+                    "max_tokens": 80,
+                    "messages": [{"role": "user", "content": f"Draft unique newsletter blurb #{i + 500} for cohort {i}"}],
+                },
+                {"X-Shadow-Service": "newsletter-worker", "X-Shadow-Env": "prod"},
+            )
+            outcomes.append({"call": i + 1, "status": code})
+            time.sleep(0.04)
 
     return {
         "scenario": scenario_id,

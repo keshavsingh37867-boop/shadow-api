@@ -28,9 +28,15 @@
     kpiEfficiency: document.getElementById("kpi-efficiency"),
     kpiCacheSub: document.getElementById("kpi-cache-sub"),
     optAutoCache: document.getElementById("opt-auto-cache"),
+    optSemanticCache: document.getElementById("opt-semantic-cache"),
     optAutoDowngrade: document.getElementById("opt-auto-downgrade"),
     optAutoCap: document.getElementById("opt-auto-cap"),
     optAutoTrim: document.getElementById("opt-auto-trim"),
+    optPiiRedact: document.getElementById("opt-pii-redact"),
+    budgetDialog: document.getElementById("budget-dialog"),
+    budgetForm: document.getElementById("budget-form"),
+    closeBudgetBtn: document.getElementById("close-budget-btn"),
+    cancelBudgetBtn: document.getElementById("cancel-budget-btn"),
     timelineCallsNote: document.getElementById("timeline-calls-note"),
     burnChart: document.getElementById("burn-chart"),
     callerList: document.getElementById("caller-list"),
@@ -110,7 +116,7 @@
   }
 
   // Light-dismiss Safari fallback for <dialog closedby="any">
-  for (const dlg of [els.inspectorDialog, els.settingsDialog]) {
+  for (const dlg of [els.inspectorDialog, els.settingsDialog, els.budgetDialog]) {
     if (!dlg) continue;
     if (!("closedBy" in HTMLDialogElement.prototype)) {
       dlg.addEventListener("click", (event) => {
@@ -344,9 +350,11 @@
     els.killSwitchBtn.classList.toggle("btn-kill-active", killOn);
 
     els.optAutoCache.checked = Boolean(cfg.auto_cache_enabled);
+    els.optSemanticCache.checked = Boolean(cfg.semantic_cache_enabled);
     els.optAutoDowngrade.checked = Boolean(cfg.auto_downgrade_enabled);
     els.optAutoCap.checked = Boolean(cfg.auto_cap_tokens_enabled);
     els.optAutoTrim.checked = Boolean(cfg.auto_trim_history_enabled);
+    els.optPiiRedact.checked = cfg.pii_guard_mode === "redact";
 
     els.kpiTotalSaved.textContent = formatUsd(data.total_saved_usd);
     els.kpiSavedSub.textContent = `${formatUsd(data.window_saved_usd)} active + ${formatUsd(data.window_avoided_usd)} blocked loops`;
@@ -358,15 +366,17 @@
     els.kpiOpenAlerts.textContent = String(data.open_alerts ?? 0);
     els.kpiBlockedCalls.textContent = `${data.blocked_calls ?? 0} calls blocked by guard`;
     els.kpiEfficiency.textContent = `${Math.round(data.avg_efficiency_score ?? 100)}%`;
-    els.kpiCacheSub.textContent = `${data.cache_hit_rate ?? 0}% cache hit • ${data.optimized_calls ?? 0} auto-optimized`;
+    const semCount = Number(data.semantic_cache_hits || 0);
+    const piiCount = Number(data.privacy_redactions || 0);
+    els.kpiCacheSub.textContent = `${data.cache_hit_rate ?? 0}% cache (${semCount} semantic) • ${data.optimized_calls ?? 0} opt • ${piiCount} PII scrubbed`;
     els.timelineCallsNote.textContent = `${data.total_calls ?? 0} calls • ${Number(data.total_tokens || 0).toLocaleString()} tokens (60m)`;
     els.tabAlertsCount.textContent = String(data.open_alerts ?? 0);
 
     renderChart(data.timeline);
-    renderCallers(data.top_callers || [], data.blocked_callers || []);
+    renderCallers(data.top_callers || [], data.blocked_callers || [], data.service_budgets || {});
   }
 
-  function renderCallers(callers, blockedList) {
+  function renderCallers(callers, blockedList, serviceBudgets) {
     const blockedSet = new Set(blockedList);
     els.callerList.textContent = "";
     if (!callers.length) {
@@ -385,9 +395,24 @@
       meta.className = "caller-meta";
       const name = document.createElement("strong");
       name.textContent = c.caller;
+      const cap = serviceBudgets[c.caller];
+      const capTxt = cap ? ` • Cap ${formatUsd(cap)}/d` : "";
       const stats = document.createElement("span");
-      stats.textContent = `${c.calls} calls • Spent ${formatUsd(c.spend_usd)} • Saved ${formatUsd(c.saved_usd)} • Eff ${Math.round(c.avg_efficiency)}%`;
+      stats.textContent = `${c.calls} calls • Spent ${formatUsd(c.spend_usd)} • Saved ${formatUsd(c.saved_usd)}${capTxt}`;
       meta.append(name, stats);
+
+      const actions = document.createElement("div");
+      actions.className = "caller-actions";
+
+      const capBtn = document.createElement("button");
+      capBtn.type = "button";
+      capBtn.className = "btn btn-secondary";
+      capBtn.textContent = cap ? `Cap ${formatUsd(cap)}` : "Set Cap";
+      capBtn.addEventListener("click", () => {
+        document.getElementById("budget-caller-input").value = c.caller;
+        document.getElementById("budget-cap-input").value = cap ? String(cap) : "0.05";
+        els.budgetDialog.showModal();
+      });
 
       const isBlocked = blockedSet.has(c.caller);
       const btn = document.createElement("button");
@@ -399,7 +424,8 @@
         await refreshAll();
       });
 
-      li.append(meta, btn);
+      actions.append(capBtn, btn);
+      li.append(meta, actions);
       els.callerList.append(li);
     }
   }
@@ -441,9 +467,16 @@
       }
       targetCell.textContent = targetLabel;
       if (call.cache_hit) {
-        targetCell.append(" ", severityBadge("ok", "CACHE HIT"));
+        const hitLabel =
+          call.cache_match_type === "semantic"
+            ? `SEMANTIC HIT (${Math.round(Number(call.cache_similarity || 0) * 100)}%)`
+            : "CACHE HIT";
+        targetCell.append(" ", severityBadge("ok", hitLabel));
       } else if (call.optimization_applied) {
         targetCell.append(" ", severityBadge("ok", "OPTIMIZED"));
+      }
+      if (call.privacy_redacted) {
+        targetCell.append(" ", severityBadge("warning", "PII REDACTED"));
       }
 
       const tokCell = document.createElement("td");
@@ -663,9 +696,11 @@
 
     const breakdown = document.createElement("p");
     breakdown.className = "muted-note";
+    const zTxt = Number(call.baseline_z_score || 0) !== 0 ? ` | Baseline Z: ${call.baseline_z_score}σ` : "";
+    const privTxt = call.privacy_redacted ? ` | Outbound PII scrubbed (${(call.privacy_findings || []).join(", ")})` : "";
     breakdown.textContent = call.is_llm
-      ? `Tokens — System: ${call.system_tokens}, History: ${call.history_tokens}, Tools: ${call.tools_tokens}, Total In: ${call.input_tokens}, Out: ${call.output_tokens}, Cached: ${call.cached_tokens} | Prompt Efficiency: ${call.efficiency_score}%`
-      : `Non-LLM Cloud API call • Fingerprint: ${call.fingerprint}`;
+      ? `Tokens — System: ${call.system_tokens}, History: ${call.history_tokens}, Tools: ${call.tools_tokens}, Total In: ${call.input_tokens}, Out: ${call.output_tokens}, Cached: ${call.cached_tokens} | Eff: ${call.efficiency_score}%${zTxt}${privTxt}`
+      : `Non-LLM Cloud API call • Fingerprint: ${call.fingerprint}${zTxt}`;
 
     els.inspectorBody.append(summary, optLine, breakdown);
 
@@ -765,6 +800,7 @@
   // Active Auto-Savings checkbox toggles
   const optBindings = [
     [els.optAutoCache, "auto_cache_enabled"],
+    [els.optSemanticCache, "semantic_cache_enabled"],
     [els.optAutoDowngrade, "auto_downgrade_enabled"],
     [els.optAutoCap, "auto_cap_tokens_enabled"],
     [els.optAutoTrim, "auto_trim_history_enabled"],
@@ -775,6 +811,25 @@
       await refreshAll();
     });
   }
+  els.optPiiRedact.addEventListener("change", async () => {
+    await apiPost("/api/config", { pii_guard_mode: els.optPiiRedact.checked ? "redact" : "alert" });
+    await refreshAll();
+  });
+
+  // Per-Service Budget Dialog
+  els.closeBudgetBtn.addEventListener("click", () => els.budgetDialog.close());
+  els.cancelBudgetBtn.addEventListener("click", () => els.budgetDialog.close());
+  els.budgetForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = new FormData(els.budgetForm);
+    await apiPost("/api/services/budget", {
+      caller: form.get("caller"),
+      daily_budget_usd: Number(form.get("daily_budget_usd") || 0),
+    });
+    els.budgetDialog.close();
+    announce("Service daily budget updated");
+    await refreshAll();
+  });
 
   // Scenario simulation triggers
   els.simButtons.addEventListener("click", async (event) => {
@@ -866,6 +921,8 @@
       document.getElementById("cfg-hourly-warn").value = cfg.thresholds?.hourly_burn_warn_usd ?? 5;
       document.getElementById("cfg-daily-budget").value = cfg.thresholds?.daily_budget_usd ?? 50;
       document.getElementById("cfg-cache-ttl").value = cfg.cache_ttl_seconds ?? 300;
+      document.getElementById("cfg-sem-threshold").value = cfg.semantic_similarity_threshold ?? 0.85;
+      document.getElementById("cfg-pii-mode").value = cfg.pii_guard_mode || "redact";
       document.getElementById("cfg-default-mock").checked = Boolean(cfg.default_mock_mode);
     }
     els.settingsDialog.showModal();
@@ -883,6 +940,8 @@
       webhook_format: form.get("webhook_format"),
       webhook_url: form.get("webhook_url"),
       cache_ttl_seconds: Number(form.get("cache_ttl_seconds")),
+      semantic_similarity_threshold: Number(form.get("semantic_similarity_threshold")),
+      pii_guard_mode: form.get("pii_guard_mode"),
       default_mock_mode: document.getElementById("cfg-default-mock").checked,
       thresholds: {
         loop_repeat_threshold: Number(form.get("loop_repeat_threshold")),
@@ -928,6 +987,7 @@
       scheduleRefresh();
     });
     source.addEventListener("config", () => scheduleRefresh());
+    source.addEventListener("service_budget", () => scheduleRefresh());
     source.addEventListener("reset", () => scheduleRefresh());
     source.onerror = () => {
       els.sseStatus.classList.remove("is-live");

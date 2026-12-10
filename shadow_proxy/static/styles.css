@@ -516,6 +516,13 @@
     }
   }
 
+  .caller-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    flex: none;
+  }
+
   .tablist {
     display: flex;
     overflow-x: auto;

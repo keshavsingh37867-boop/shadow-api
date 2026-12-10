@@ -49,6 +49,12 @@ class DetectionThresholds:
     daily_budget_usd: float = 50.0
     alert_cooldown_seconds: int = 20
 
+    # Adaptive baseline Z-score spike detection
+    baseline_slice_seconds: int = 10
+    baseline_min_slices: int = 4
+    baseline_zscore_threshold: float = 3.0
+    baseline_min_calls_in_slice: int = 5
+
 
 @dataclass
 class ProxyConfig:
@@ -67,11 +73,19 @@ class ProxyConfig:
 
     # Active Cost-Saving Engine toggles (inactive in read-only "audit" mode)
     auto_cache_enabled: bool = True
+    semantic_cache_enabled: bool = True
+    semantic_similarity_threshold: float = 0.85
     cache_ttl_seconds: int = 300
     auto_downgrade_enabled: bool = True
     auto_cap_tokens_enabled: bool = True
     auto_trim_history_enabled: bool = False
     default_safe_max_tokens: int = 1024
+
+    # Privacy / Secret Leak Guard ("off", "alert", "redact")
+    pii_guard_mode: str = "redact"
+
+    # Per-service daily USD budget caps
+    service_budgets: dict[str, float] = field(default_factory=dict)
 
     # Optional real webhook URL (Slack / Discord / PagerDuty / generic JSON POST)
     webhook_url: str = ""
@@ -113,12 +127,23 @@ class ProxyConfig:
             self.emergency_kill_switch = bool(payload["emergency_kill_switch"])
         for bool_field in (
             "auto_cache_enabled",
+            "semantic_cache_enabled",
             "auto_downgrade_enabled",
             "auto_cap_tokens_enabled",
             "auto_trim_history_enabled",
         ):
             if bool_field in payload:
                 setattr(self, bool_field, bool(payload[bool_field]))
+        if "semantic_similarity_threshold" in payload:
+            self.semantic_similarity_threshold = max(0.5, min(0.99, float(payload["semantic_similarity_threshold"])))
+        if "pii_guard_mode" in payload and payload["pii_guard_mode"] in {"off", "alert", "redact"}:
+            self.pii_guard_mode = payload["pii_guard_mode"]
+        if isinstance(payload.get("service_budgets"), dict):
+            self.service_budgets = {
+                str(k): max(0.0, float(v))
+                for k, v in payload["service_budgets"].items()
+                if float(v) > 0
+            }
         if "cache_ttl_seconds" in payload:
             self.cache_ttl_seconds = max(5, min(86400, int(payload["cache_ttl_seconds"])))
         if "default_safe_max_tokens" in payload:

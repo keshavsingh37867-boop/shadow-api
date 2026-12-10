@@ -130,6 +130,10 @@
           <span>Smart Response Cache</span>
         </label>
         <label class="toggle-chip">
+          <input type="checkbox" id="opt-semantic-cache" checked>
+          <span>Semantic Cache (Near-Dup)</span>
+        </label>
+        <label class="toggle-chip">
           <input type="checkbox" id="opt-auto-downgrade" checked>
           <span>Auto-Downgrade Trivial Prompts</span>
         </label>
@@ -141,10 +145,17 @@
           <input type="checkbox" id="opt-auto-trim">
           <span>Auto-Trim Long Chat History</span>
         </label>
+        <label class="toggle-chip">
+          <input type="checkbox" id="opt-pii-redact" checked>
+          <span>Auto-Redact Secrets &amp; PII</span>
+        </label>
       </div>
 
       <div class="sim-actions" id="sim-buttons">
         <button type="button" class="btn btn-primary" data-scenario="auto_savings_showcase">Active Savings Showcase</button>
+        <button type="button" class="btn btn-primary" data-scenario="semantic_cache_demo">Semantic Cache Demo</button>
+        <button type="button" class="btn btn-warning" data-scenario="pii_leak_demo">PII &amp; Secret Leak Guard</button>
+        <button type="button" class="btn btn-danger" data-scenario="baseline_surge_demo">Baseline Z-Score Surge</button>
         <button type="button" class="btn btn-secondary" data-scenario="healthy_traffic">Healthy Traffic</button>
         <button type="button" class="btn btn-danger" data-scenario="rogue_loop">Simulate Rogue Loop</button>
         <button type="button" class="btn btn-warning" data-scenario="prompt_bloat">Simulate Prompt Bloat</button>
@@ -410,6 +421,18 @@ client = OpenAI(
           <label for="cfg-cache-ttl">Response Cache TTL (seconds)</label>
           <input id="cfg-cache-ttl" name="cache_ttl_seconds" type="number" min="5" max="86400" required>
         </div>
+        <div class="form-field">
+          <label for="cfg-sem-threshold">Semantic Similarity Threshold</label>
+          <input id="cfg-sem-threshold" name="semantic_similarity_threshold" type="number" step="0.01" min="0.50" max="0.99" required>
+        </div>
+        <div class="form-field">
+          <label for="cfg-pii-mode">Secret / PII Guard Mode</label>
+          <select id="cfg-pii-mode" name="pii_guard_mode">
+            <option value="redact">Alert &amp; Auto-Redact Outbound</option>
+            <option value="alert">Alert Only (Do Not Modify)</option>
+            <option value="off">Off</option>
+          </select>
+        </div>
         <div class="form-field checkbox-field">
           <input id="cfg-default-mock" name="default_mock_mode" type="checkbox">
           <label for="cfg-default-mock">Route all requests to local Mock Upstream by default</label>
@@ -418,6 +441,30 @@ client = OpenAI(
       <div class="dialog-footer">
         <button type="button" class="btn btn-secondary" id="cancel-settings-btn">Cancel</button>
         <button type="submit" class="btn btn-primary">Save Configuration</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Per-Service Daily Budget Dialog -->
+  <dialog id="budget-dialog" class="modal-dialog" closedby="any" aria-labelledby="budget-dialog-title">
+    <form id="budget-form" class="dialog-form">
+      <div class="dialog-header">
+        <h2 id="budget-dialog-title">Set Per-Service Daily Quota</h2>
+        <button type="button" class="btn btn-ghost" id="close-budget-btn" aria-label="Close budget dialog">Close</button>
+      </div>
+      <div class="dialog-body form-grid">
+        <div class="form-field">
+          <label for="budget-caller-input">Service Name</label>
+          <input id="budget-caller-input" name="caller" type="text" readonly>
+        </div>
+        <div class="form-field">
+          <label for="budget-cap-input">Daily Budget Cap ($ USD — leave 0 to clear)</label>
+          <input id="budget-cap-input" name="daily_budget_usd" type="number" step="0.01" min="0" required>
+        </div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn btn-secondary" id="cancel-budget-btn">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save Service Quota</button>
       </div>
     </form>
   </dialog>
